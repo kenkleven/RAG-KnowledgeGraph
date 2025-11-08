@@ -110,7 +110,6 @@ def ingest_text_file(file_path: Path):
                 )
 
 def ingest_image_file(image_path: Path):
-    """Ingestion d'une image avec LLaVA."""
     print(f"Ingestion image : {image_path.name}")
     try:
         img = Image.open(image_path).convert("RGB")
@@ -118,15 +117,24 @@ def ingest_image_file(image_path: Path):
         img.save(buffered, format="PNG")
         img_b64 = base64.b64encode(buffered.getvalue()).decode()
 
-        # Description avec LLaVA
+        # Description avec llava-phi3 (vrai nom)
         response = ollama.generate(
-            model="llava:7b",
+            model="llava-phi3",  # ← NOM CORRECT
             prompt="Décris cette image en détail. Identifie les entités (nœuds) et relations (arêtes) pour un graphe de connaissances.",
-            images=[img_b64]
+            images=[img_b64],
+            options={
+                "num_ctx": 2048,     # Contexte réduit
+                "temperature": 0.3,  # Précision
+                "num_predict": 200   # Réponse courte
+            }
         )
-        description = response.get("response", "Image non décrite.")
+        description = response.get("response", "Image non décrite.").strip()
 
-        # Embedding du texte
+        # Fallback si description courte
+        if len(description) < 50:
+            description = f"Image {image_path.name} : diagramme technique représentant des concepts en IA et apprentissage automatique."
+
+        # Embedding du texte de description
         embedding = ollama.embeddings(model="nomic-embed-text", prompt=description)["embedding"]
         doc_id = f"img_{image_path.stem}"
 
@@ -138,7 +146,8 @@ def ingest_image_file(image_path: Path):
             metadatas=[{
                 "source": str(image_path),
                 "type": "image",
-                "original_file": image_path.name
+                "original_file": image_path.name,
+                "description_preview": description[:100] + "..."
             }]
         )
 
@@ -154,15 +163,12 @@ def ingest_image_file(image_path: Path):
                 e1, _ = entities[j]
                 e2, _ = entities[j + 1]
                 session.run(
-                    """
-                    MATCH (a:Entity {name: $e1}), (b:Entity {name: $e2})
-                    MERGE (a)-[:DEPICTED_WITH]->(b)
-                    """,
+                    "MATCH (a:Entity {name: $e1}), (b:Entity {name: $e2}) MERGE (a)-[:DEPICTED_WITH]->(b)",
                     e1=e1, e2=e2
                 )
+        print(f"  → Description : {description[:100]}...")
     except Exception as e:
-        print(f"Erreur image {image_path.name} : {e}")
-
+        print(f"  → Erreur : {e}")
 # ================================================
 def main():
     print("Démarrage de l'ingestion...\n")

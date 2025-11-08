@@ -1,9 +1,13 @@
 # src/rag_engine.py
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import ollama
 from neo4j import GraphDatabase
 import chromadb
+import spacy
+from PIL import Image
+import base64
+from io import BytesIO
 
 class ChunkResult(BaseModel):
     id: str
@@ -17,17 +21,20 @@ class RAGEngine:
             auth=("neo4j", "kenrag2025")
         )
         self.collection = chromadb.PersistentClient(path="vector_db").get_collection("kg_chunks")
+        self.nlp = spacy.load("en_core_web_sm")  # Chargé une fois
 
-    def hybrid_search(self, query: str, top_k: int = 3) -> tuple[list[str], str]:
-        # Vectoriel
-        results = self.collection.query(query_texts=[query], n_results=top_k)
-        chunks = results["documents"][0]
+    def hybrid_search(self, query: str, top_k: int = 3) -> Tuple[List[str], str]:
+        """Recherche vectorielle + Graphe Neo4j"""
+        # 1. Recherche vectorielle
+        try:
+            results = self.collection.query(query_texts=[query], n_results=top_k)
+            chunks = results["documents"][0]
+        except:
+            chunks = []
 
-        # Graphe
-        import spacy
-        nlp = spacy.load("en_core_web_sm")
-        doc = nlp(query)
-        entities = [ent.text for ent in doc.ents]
+        # 2. Expansion via graphe
+        doc = self.nlp(query)
+        entities = [ent.text.strip() for ent in doc.ents if ent.text.strip()]
 
         graph_context = ""
         with self.driver.session() as session:
@@ -45,20 +52,22 @@ class RAGEngine:
         return chunks, graph_context
 
     def generate_response(self, query: str) -> str:
+        """Génération RAG avec Gemma"""
         chunks, graph = self.hybrid_search(query)
-        context = "\n\n".join(chunks)
+        context = "\n\n".join(chunks) if chunks else "Aucun contexte trouvé."
         if graph:
             context += "\n\nConnaissances liées :\n" + graph
 
         prompt = f"""
-        Tu es un assistant expert. Utilise uniquement le contexte ci-dessous pour répondre.
+        Tu es un assistant expert en IA et recherche scientifique.
+        Utilise **uniquement** le contexte ci-dessous pour répondre.
 
         Contexte :
         {context}
 
         Question : {query}
 
-        Réponse claire et sourcée :
+        Réponse claire, concise et sourcée :
         """
 
         try:
@@ -66,3 +75,27 @@ class RAGEngine:
             return result.get("response", "Réponse non disponible.")
         except Exception as e:
             return f"Erreur génération : {e}"
+
+    def describe_image(self, image_bytes: bytes) -> str:
+        """Analyse d'image avec llava-phi3 (léger)"""
+        try:
+            # Convertir en base64
+            img = Image.open(BytesIO(image_bytes)).convert("RGB")
+            buffered = BytesIO()
+            img.save(buffered, format="PNG")
+            img_b64 = base64.b64encode(buffered.getvalue()).decode()
+
+            # LLaVA léger
+            response = ollama.generate(
+                model="llava-phi3",  # ← MODÈLE RÉEL ET LÉGER
+                prompt="Décris cette image en détail. Identifie les entités (personnes, objets, concepts) et relations pour un graphe de connaissances.",
+                images=[img_b64],
+                options={
+                    "num_ctx": 2048,
+                    "temperature": 0.3,
+                    "num_predict": 250
+                }
+            )
+            return response.get("response", "Description non disponible.")
+        except Exception as e:
+            return f"Erreur analyse image : {e}\nVérifiez : `ollama pull llava-phi3`"
