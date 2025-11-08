@@ -1,0 +1,7 @@
+streamlit
+ollama
+neo4j
+chromadb
+spacy
+rank-bm25
+python-dotenv
